@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
@@ -73,6 +74,18 @@ public class Delivery {
     @Path("/asymmetric/fetch")
     public Response fetchAsymmetricKeys(@HeaderParam("Authorization") String authorization,
                                         fetchAsymmetricKeysPayload payload) {
+        return fetchDeviceKeys(authorization, payload, device -> device.publicIdentityKey);
+    }
+
+    @POST
+    @Path("/asymmetric/fetch-signing")
+    public Response fetchSigningKeys(@HeaderParam("Authorization") String authorization,
+                                     fetchAsymmetricKeysPayload payload) {
+        return fetchDeviceKeys(authorization, payload, device -> device.publicSignKey);
+    }
+
+    private Response fetchDeviceKeys(String authorization, fetchAsymmetricKeysPayload payload,
+                                     Function<UserDevice, String> keyOf) {
         // Make sure that auth is good
         var user = auth.validateToken(authorization);
         if (!user.valid()) {
@@ -107,7 +120,7 @@ public class Delivery {
 
         response = devices.stream()
                 .collect(Collectors.groupingBy(device -> device.userUUID, Collectors.toMap(device -> device.deviceId,
-                        device -> device.publicIdentityKey)));
+                        keyOf)));
 
         return Response.ok(response)
                 .build();

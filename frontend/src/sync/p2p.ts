@@ -5,17 +5,20 @@
  * 1. On login, register with PeerJS server using deviceId as peer ID
  * 2. Discover other devices via delivery service's device list
  * 3. Connect to each online device
- * 4. Challenge-response authentication:
- *    - Responder sends random 32-byte challenge
- *    - Requester signs with ML-DSA + ECDSA
- *    - Responder verifies both signatures
- * 5. Transfer encrypted message history
+ * 4. Mutual challenge-response authentication (ML-DSA + ECDSA):
+ *    - Each side signs both nonces plus both user and device IDs, so a
+ *      signature can't be relayed to another device
+ *    - Each side verifies against the signing key registered with the delivery
+ *      service, never a key supplied by the peer
+ * 5. Transfer message history (own devices only) or a single attachment
+ *    (own devices and members of that message's chat)
  * 6. Merge into local IndexedDB (dedup by messageUuid)
  */
 
 import Peer, { type DataConnection } from 'peerjs';
 import type { DB, StoredMessage, Chat, Contact } from '../db/indexeddb';
 import { hybridSign, hybridVerify } from '../crypto/encrypt';
+import { fetchSigningKeys } from '../api/delivery';
 import type { DSALevel, ECCurve } from '../crypto/keys';
 
 interface P2PSyncConfig {
@@ -24,8 +27,6 @@ interface P2PSyncConfig {
   token: string;
   ecdsaPrivateKey: CryptoKey;
   mldsaSecretKey: Uint8Array;
-  ecdsaPublicRaw: ArrayBuffer;
-  mldsaPublicKey: Uint8Array;
   dsaLevel: DSALevel;
   curve: ECCurve;
   db: DB;
@@ -39,13 +40,27 @@ interface ChallengeMessage {
 interface ChallengeResponse {
   type: 'challenge-response';
   signaturePackage: string;
+  userUuid: string;
   deviceId: string;
-  publicSignKey: string; // JSON bundle for verification
+  nonce: string; // base64, signed by the responder in return
 }
 
 interface VerificationResult {
   type: 'verification-result';
   accepted: boolean;
+  signaturePackage?: string; // responder's signature, present when accepted
+}
+
+interface PeerIdentity {
+  userUuid: string;
+  deviceId: string;
+}
+
+interface Handshake {
+  requester: PeerIdentity;
+  responder: PeerIdentity;
+  requesterNonce: string;
+  responderNonce: string;
 }
 
 interface HistoryRequest {
@@ -87,7 +102,6 @@ type P2PMessage =
 export class P2PSync {
   private peer: Peer | null = null;
   private config: P2PSyncConfig;
-  private authenticatedPeers: Set<string> = new Set();
   private onSyncComplete: ((count: number) => void) | null = null;
 
   constructor(config: P2PSyncConfig) {
@@ -149,7 +163,7 @@ export class P2PSync {
       }, 30000);
 
       conn.on('open', () => {
-        this.performClientAuth(conn)
+        this.performClientAuth(conn, { userUuid: this.config.userUuid, deviceId: targetDeviceId })
           .then(async (accepted) => {
             if (!accepted) {
               cleanup();
@@ -206,15 +220,14 @@ export class P2PSync {
 
     conn.on('open', () => {
       this.performServerAuth(conn)
-        .then(async (accepted) => {
+        .then((peer) => {
           clearTimeout(timeoutId);
-          if (!accepted) {
+          if (!peer) {
             conn.close();
             return;
           }
 
-          // Listen for history requests
-          this.handleHistoryRequests(conn);
+          this.handleHistoryRequests(conn, peer);
         })
         .catch(() => {
           clearTimeout(timeoutId);
@@ -223,68 +236,85 @@ export class P2PSync {
     });
   }
 
+  private get self(): PeerIdentity {
+    return { userUuid: this.config.userUuid, deviceId: this.config.deviceId };
+  }
+
+  private signHandshake(role: 'requester' | 'responder', handshake: Handshake): Promise<string> {
+    return hybridSign(
+      handshakeBytes(role, handshake),
+      this.config.ecdsaPrivateKey,
+      this.config.mldsaSecretKey,
+      this.config.dsaLevel,
+      this.config.curve
+    );
+  }
+
+  /** Verify a peer's signature against the key registered for that user's device */
+  private async verifyHandshake(
+    role: 'requester' | 'responder',
+    handshake: Handshake,
+    signaturePackage: string,
+  ): Promise<boolean> {
+    const { userUuid, deviceId } = handshake[role];
+    const keys = await fetchSigningKeys(this.config.token, [userUuid]);
+    const registered = keys[userUuid]?.[deviceId];
+    if (!registered) return false;
+
+    const { ecdsa, mldsa, params } = JSON.parse(registered);
+    return hybridVerify(
+      handshakeBytes(role, handshake),
+      signaturePackage,
+      base64ToUint8(ecdsa),
+      base64ToUint8(mldsa),
+      params.dsaLevel as DSALevel,
+      params.curve as ECCurve
+    );
+  }
+
+  /** Whether we share any chat with this user */
+  private async sharesChatWith(userUuid: string): Promise<boolean> {
+    const chats = await this.config.db.getChats();
+    return chats.some((chat) => chat.memberUuids.includes(userUuid));
+  }
+
   /**
-   * Server-side auth: send challenge, verify response
+   * Server-side auth: send challenge, verify response, prove our own identity.
+   * Resolves to the verified peer, or null if rejected.
    */
-  private async performServerAuth(conn: DataConnection): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
-      // Generate challenge
-      const nonce = new Uint8Array(32);
-      crypto.getRandomValues(nonce);
-      const nonceB64 = uint8ToBase64(nonce);
+  private async performServerAuth(conn: DataConnection): Promise<PeerIdentity | null> {
+    return new Promise<PeerIdentity | null>((resolve) => {
+      const responderNonce = randomNonce();
 
-      const challenge: ChallengeMessage = {
-        type: 'challenge',
-        nonce: nonceB64,
-      };
-      conn.send(challenge);
-
-      // Wait for response
       const handler = async (data: unknown) => {
         const msg = data as P2PMessage;
         if (msg.type !== 'challenge-response') return;
 
         conn.off('data', handler);
         const response = msg as ChallengeResponse;
+        const requester: PeerIdentity = { userUuid: response.userUuid, deviceId: response.deviceId };
+        const handshake: Handshake = {
+          requester,
+          responder: this.self,
+          requesterNonce: response.nonce,
+          responderNonce,
+        };
 
         try {
-          // Parse the responder's public sign key
-          const pubBundle = JSON.parse(response.publicSignKey);
-          const ecdsaPubRaw = base64ToUint8(pubBundle.ecdsa);
-          const mldsaPubKey = base64ToUint8(pubBundle.mldsa);
-          const curve = pubBundle.params.curve as ECCurve;
-          const dsaLevel = pubBundle.params.dsaLevel as DSALevel;
+          const allowed =
+            requester.deviceId === conn.peer &&
+            (requester.userUuid === this.config.userUuid || await this.sharesChatWith(requester.userUuid)) &&
+            await this.verifyHandshake('requester', handshake, response.signaturePackage);
 
-          // Import ECDSA public key
-          const ecdsaPubKey = await crypto.subtle.importKey(
-            'raw',
-            ecdsaPubRaw as BufferSource,
-            { name: 'ECDSA', namedCurve: curve },
-            false,
-            ['verify']
-          );
-
-          // Verify the signature
-          const verified = await hybridVerify(
-            nonce,
-            response.signaturePackage,
-            ecdsaPubKey,
-            mldsaPubKey,
-            dsaLevel,
-            curve
-          );
-
-          const result: VerificationResult = {
-            type: 'verification-result',
-            accepted: verified,
-          };
+          const result: VerificationResult = allowed
+            ? {
+                type: 'verification-result',
+                accepted: true,
+                signaturePackage: await this.signHandshake('responder', handshake),
+              }
+            : { type: 'verification-result', accepted: false };
           conn.send(result);
-
-          if (verified) {
-            this.authenticatedPeers.add(response.deviceId);
-          }
-
-          resolve(verified);
+          resolve(allowed ? requester : null);
         } catch (err) {
           console.error('[P2P] Auth verification error:', err);
           const result: VerificationResult = {
@@ -292,64 +322,64 @@ export class P2PSync {
             accepted: false,
           };
           conn.send(result);
-          resolve(false);
+          resolve(null);
         }
       };
 
       conn.on('data', handler);
+
+      const challenge: ChallengeMessage = {
+        type: 'challenge',
+        nonce: responderNonce,
+      };
+      conn.send(challenge);
     });
   }
 
   /**
-   * Client-side auth: receive challenge, sign and respond
+   * Client-side auth: sign the challenge, then verify that the responder
+   * really is `target`
    */
-  private async performClientAuth(conn: DataConnection): Promise<boolean> {
+  private async performClientAuth(conn: DataConnection, target: PeerIdentity): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       const handler = async (data: unknown) => {
         const msg = data as P2PMessage;
 
         if (msg.type === 'challenge') {
           conn.off('data', handler);
-          const challenge = msg as ChallengeMessage;
-          const nonce = base64ToUint8(challenge.nonce);
+          const handshake: Handshake = {
+            requester: this.self,
+            responder: target,
+            requesterNonce: randomNonce(),
+            responderNonce: (msg as ChallengeMessage).nonce,
+          };
 
           try {
-            // Sign the challenge
-            const signaturePackage = await hybridSign(
-              nonce,
-              this.config.ecdsaPrivateKey,
-              this.config.mldsaSecretKey,
-              this.config.dsaLevel,
-              this.config.curve
-            );
+            const signaturePackage = await this.signHandshake('requester', handshake);
 
-            // Build public sign key bundle for verification
-            const pubSignKey = JSON.stringify({
-              ecdsa: uint8ToBase64(new Uint8Array(this.config.ecdsaPublicRaw)),
-              mldsa: uint8ToBase64(this.config.mldsaPublicKey),
-              params: {
-                curve: this.config.curve,
-                dsaLevel: this.config.dsaLevel,
-              },
-            });
+            // Wait for verification result
+            const resultHandler = async (resultData: unknown) => {
+              const result = resultData as P2PMessage;
+              if (result.type !== 'verification-result') return;
+
+              conn.off('data', resultHandler);
+              const { accepted, signaturePackage: proof } = result as VerificationResult;
+              try {
+                resolve(accepted && !!proof && await this.verifyHandshake('responder', handshake, proof));
+              } catch (err) {
+                console.error('[P2P] Auth verification error:', err);
+                resolve(false);
+              }
+            };
+            conn.on('data', resultHandler);
 
             const response: ChallengeResponse = {
               type: 'challenge-response',
               signaturePackage,
-              deviceId: this.config.deviceId,
-              publicSignKey: pubSignKey,
+              ...handshake.requester,
+              nonce: handshake.requesterNonce,
             };
             conn.send(response);
-
-            // Wait for verification result
-            const resultHandler = (resultData: unknown) => {
-              const resultMsg = resultData as P2PMessage;
-              if (resultMsg.type === 'verification-result') {
-                conn.off('data', resultHandler);
-                resolve((resultMsg as VerificationResult).accepted);
-              }
-            };
-            conn.on('data', resultHandler);
           } catch (err) {
             console.error('[P2P] Auth signing error:', err);
             resolve(false);
@@ -361,15 +391,19 @@ export class P2PSync {
     });
   }
 
-  /** Handle history requests from an authenticated peer */
-  private handleHistoryRequests(conn: DataConnection): void {
+  /** Handle history and attachment requests from an authenticated peer */
+  private handleHistoryRequests(conn: DataConnection, peer: PeerIdentity): void {
+    const isOwnDevice = peer.userUuid === this.config.userUuid;
+
     conn.on('data', async (data: unknown) => {
       const msg = data as P2PMessage;
       if (msg.type === 'attachment-request') {
         const req = msg as AttachmentRequest;
         try {
           const m = await this.config.db.getMessageByUuid(req.messageUuid);
-          if (m && m.attachment) {
+          const chat = m && await this.config.db.getChat(m.chatUuid);
+          const allowed = isOwnDevice || !!chat?.memberUuids.includes(peer.userUuid);
+          if (m && m.attachment && allowed) {
             conn.send({
               type: 'attachment-response',
               messageUuid: req.messageUuid,
@@ -392,6 +426,11 @@ export class P2PSync {
       }
 
       if (msg.type !== 'history-request') return;
+      if (!isOwnDevice) {
+        console.warn('[P2P] Refused history request from another user:', peer.userUuid);
+        conn.close();
+        return;
+      }
 
       const request = msg as HistoryRequest;
 
@@ -521,7 +560,7 @@ export class P2PSync {
   }
 
   /** Request a specific attachment from a device */
-  async requestAttachment(targetDeviceId: string, messageUuid: string): Promise<AttachmentResponse> {
+  async requestAttachment(targetUserUuid: string, targetDeviceId: string, messageUuid: string): Promise<AttachmentResponse> {
     if (!this.peer || !this.peer.open) {
       throw new Error('P2P not started');
     }
@@ -541,7 +580,7 @@ export class P2PSync {
       }, 60000); // 60s timeout for large files
 
       conn.on('open', () => {
-        this.performClientAuth(conn)
+        this.performClientAuth(conn, { userUuid: targetUserUuid, deviceId: targetDeviceId })
           .then((accepted) => {
             if (!accepted) {
               cleanup();
@@ -578,7 +617,6 @@ export class P2PSync {
 
   /** Disconnect and clean up */
   destroy(): void {
-    this.authenticatedPeers.clear();
     if (this.peer) {
       this.peer.destroy();
       this.peer = null;
@@ -587,6 +625,25 @@ export class P2PSync {
 }
 
 // Helpers
+
+/** The exact bytes each side signs. The prefix keeps these distinct from message signatures. */
+function handshakeBytes(role: 'requester' | 'responder', h: Handshake): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify([
+    'chatapp-p2p-auth-v1',
+    role,
+    h.requester.userUuid,
+    h.requester.deviceId,
+    h.responder.userUuid,
+    h.responder.deviceId,
+    h.requesterNonce,
+    h.responderNonce,
+  ]));
+}
+
+function randomNonce(): string {
+  return uint8ToBase64(crypto.getRandomValues(new Uint8Array(32)));
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {

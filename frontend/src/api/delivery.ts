@@ -93,6 +93,26 @@ export async function fetchAsymmetricKeys(
 }
 
 /**
+ * Fetch the registered public signing keys for a list of user UUIDs.
+ * POST /asymmetric/fetch-signing  body: { UUIDs: [...] }
+ * Returns: { userUuid: { deviceId: publicSignKey, ... }, ... }
+ */
+export async function fetchSigningKeys(
+  token: string,
+  uuids: string[],
+): Promise<Record<string, Record<string, string>>> {
+  const response = await fetch(`${BASE_URL}/asymmetric/fetch-signing`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeader(token),
+    },
+    body: JSON.stringify({ UUIDs: uuids }),
+  });
+  return handleResponse<Record<string, Record<string, string>>>(response);
+}
+
+/**
  * Upload encrypted symmetric sender keys for recipient devices.
  * POST /symmetric/upload  body: { keys: { recipientUuid: { deviceId: encryptedKey } } }
  */

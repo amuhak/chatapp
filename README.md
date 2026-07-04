@@ -34,6 +34,8 @@ The backend should be physically incapable of every revealing data sent by the u
     * `GET /asymmetric/fetch`: Fetches the public key bundle for a given UUIDs. Return a public key bundle
       containing the public keys of all devices associated with that UUID.
         * Input: list of UUIDs in body. Output: `{"uuid": {"device_uuid": "public_key", ...}, ...}`
+    * `POST /asymmetric/fetch-signing`: Same input and output shape, but returns each device's public signing key. Used
+      to authenticate devices during P2P sync.
     * `POST /symmetric/upload`: Clients upload the encrypted sender keys (one per recipient device). In one large JSON.
         * Send a JSON `{"recipient_uuid": {"device_uuid": "encrypted_sender_key"}, ...}}`
     * `GET /symmetric/fetch?deviceId=<deviceId>`: Clients fetch any pending encrypted sender keys for their device.

@@ -123,8 +123,6 @@ export function renderChatPage(container: HTMLElement, db: DB, router: Router): 
       token: session.token,
       ecdsaPrivateKey: keyBundle.ecdsaKeyPair.privateKey,
       mldsaSecretKey: keyBundle.mldsaSecretKey,
-      ecdsaPublicRaw: keyBundle.ecdsaPublicRaw,
-      mldsaPublicKey: keyBundle.mldsaPublicKey,
       dsaLevel: keyBundle.dsaLevel,
       curve: keyBundle.curve,
       db: db
@@ -504,7 +502,7 @@ export function renderChatPage(container: HTMLElement, db: DB, router: Router): 
             for (const otherDeviceId of Object.keys(devices)) {
               if (otherDeviceId === device.deviceId) continue;
               try {
-                const res = await p2pSync.requestAttachment(otherDeviceId, msg.messageUuid);
+                const res = await p2pSync.requestAttachment(uuid, otherDeviceId, msg.messageUuid);
                 if (res.found && res.attachment) {
                   const m = await db.getMessageByUuid(msg.messageUuid);
                   if (m) {
@@ -564,7 +562,7 @@ export function renderChatPage(container: HTMLElement, db: DB, router: Router): 
                if (otherDeviceId === device.deviceId) continue;
                
                try {
-                 const res = await p2pSync.requestAttachment(otherDeviceId, msgUuid);
+                 const res = await p2pSync.requestAttachment(uuid, otherDeviceId, msgUuid);
                  if (res.found && res.attachment) {
                    // Save to db
                    const m = await db.getMessageByUuid(msgUuid);
